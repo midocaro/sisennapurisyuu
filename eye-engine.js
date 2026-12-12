@@ -1,126 +1,400 @@
 /**
- * 視線認識・カメラ・音響・音声合成 共通基盤エンジン
+ * 視線・頭部姿勢入力 共通エンジン
+ * MediaPipe FaceLandmarker + 0.5秒自動正面キャリブレーション
  */
 const AudioEngine = {
   ctx: null,
   init() {
-    if (!this.ctx) {
-      const AudioCtx = window.AudioContext || window.webkitAudioContext;
-      this.ctx = new AudioCtx();
-    }
+    try {
+      if (!this.ctx) {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        this.ctx = new AudioCtx();
+      }
+      if (this.ctx && this.ctx.state === 'suspended') {
+        this.ctx.resume().catch(() => {});
+      }
+    } catch (e) {}
+  },
+  playTone(freqStart, freqEnd, duration, vol = 0.25) {
+    try {
+      this.init();
+      if (!this.ctx) return;
+      const now = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.connect(gain);
+      gain.connect(this.ctx.destination);
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(freqStart, now);
+      if (freqEnd !== freqStart) {
+        osc.frequency.exponentialRampToValueAtTime(freqEnd, now + duration * 0.6);
+      }
+      gain.gain.setValueAtTime(vol, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + duration);
+      osc.start(now);
+      osc.stop(now + duration + 0.02);
+    } catch (e) {}
+  },
+  playCalibStart() {
+    this.playTone(440, 523.25, 0.14, 0.15);
+  },
+  playCalibDone() {
+    this.playTone(587.33, 880, 0.22, 0.2);
   },
   playSuccess() {
-    this.init();
-    const now = this.ctx.currentTime;
-    const osc = this.ctx.createOscillator();
-    const gain = this.ctx.createGain();
-    osc.connect(gain);
-    gain.connect(this.ctx.destination);
-    osc.type = 'triangle';
-    osc.frequency.setValueAtTime(523.25, now); // C5
-    osc.frequency.exponentialRampToValueAtTime(1046.5, now + 0.15); // C6
-    gain.gain.setValueAtTime(0.3, now);
-    gain.gain.exponentialRampToValueAtTime(0.01, now + 0.4);
-    osc.start(now);
-    osc.stop(now + 0.45);
+    this.playTone(523.25, 1046.5, 0.42, 0.3);
   }
 };
 
 const EyeEngine = {
-  camera: null,
+  // 定数
+  GAZE_LR_THRESHOLD: 0.09,
+  GAZE_VERT_THRESHOLD: 0.11,
+  GAZE_SLIDER_FULL_SCALE: 0.30,
+  AUTO_CALIB_DURATION_MS: 500,
+  FACE_LOST_RECALIB_MS: 800,
+
+  // 状態
+  faceLandmarker: null,
+  isModelLoading: false,
   isEyeActive: false,
+  stream: null,
   outStream: null,
-  videoEl: null,
-  statusEl: null,
-  faceMesh: null,
-  onGazeCallback: null,
+  rafId: null,
+  lastVideoTime: -1,
 
-  init() {
-    this.videoEl = document.getElementById('webcam');
-    this.statusEl = document.getElementById('status-indicator');
+  // キャリブレーション状態 ('idle' | 'waiting' | 'sampling' | 'done')
+  autoCalibState: 'idle',
+  calibStartTime: 0,
+  calibSamplesX: [],
+  calibSamplesY: [],
+  gazeBaselineOffset: 0,
+  gazeBaselineOffsetY: 0,
+  smoothedGazeScore: 0,
+  smoothedGazeY: 0,
+  faceLostTime: 0,
 
-    this.faceMesh = new FaceMesh({
-      locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${file}`
-    });
-    this.faceMesh.setOptions({
-      maxNumFaces: 1,
-      refineLandmarks: true,
-      minDetectionConfidence: 0.5,
-      minTrackingConfidence: 0.5
-    });
-    this.faceMesh.onResults(this.onResults.bind(this));
+  // コールバック
+  onUpdateCallback: null,
+  onErrorCallback: null,
+
+  clamp(min, max, val) {
+    return Math.max(min, Math.min(max, val));
+  },
+
+  trimmedMean(samples) {
+    if (!samples || samples.length === 0) return 0;
+    const sorted = [...samples].sort((a, b) => a - b);
+    if (sorted.length >= 5) {
+      const cut = Math.floor(sorted.length * 0.2);
+      const sliced = sorted.slice(cut, sorted.length - cut);
+      return sliced.reduce((acc, v) => acc + v, 0) / sliced.length;
+    }
+    return sorted.reduce((acc, v) => acc + v, 0) / sorted.length;
   },
 
   speak(text) {
-    if (!('speechSynthesis' in window)) return;
-    window.speechSynthesis.cancel();
-    const uttr = new SpeechSynthesisUtterance(text);
-    uttr.lang = 'ja-JP';
-    uttr.rate = 1.0;
-    uttr.pitch = 1.1;
-    window.speechSynthesis.speak(uttr);
+    try {
+      if (!('speechSynthesis' in window)) return;
+      window.speechSynthesis.cancel();
+      const uttr = new SpeechSynthesisUtterance(text);
+      uttr.lang = 'ja-JP';
+      uttr.rate = 1.0;
+      uttr.pitch = 1.1;
+      window.speechSynthesis.speak(uttr);
+    } catch (e) {}
   },
 
-  async startEyeCamera(callback) {
-    this.onGazeCallback = callback;
-    if (this.isEyeActive) return true;
-    this.stopOutCamera();
-
-    if (!this.faceMesh) this.init();
-    this.statusEl.className = 'loading';
-
+  async ensureModel() {
+    if (this.faceLandmarker) return true;
+    if (this.isModelLoading) return false;
+    this.isModelLoading = true;
     try {
-      if (!this.camera) {
-        this.camera = new Camera(this.videoEl, {
-          onFrame: async () => {
-            if (this.isEyeActive) {
-              await this.faceMesh.send({ image: this.videoEl });
-            }
-          },
-          facingMode: 'user',
-          width: 640,
-          height: 480
-        });
-      }
-      await this.camera.start();
-      this.isEyeActive = true;
-      document.body.classList.add('camera-on');
-      this.statusEl.className = 'active';
+      const vision = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs');
+      const { FilesetResolver, FaceLandmarker } = vision;
+      const filesetResolver = await FilesetResolver.forVisionTasks(
+        'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm'
+      );
+      this.faceLandmarker = await FaceLandmarker.createFromOptions(filesetResolver, {
+        baseOptions: {
+          modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task',
+          delegate: 'GPU'
+        },
+        runningMode: 'VIDEO',
+        numFaces: 1,
+        outputFaceBlendshapes: true,
+        minFaceDetectionConfidence: 0.35,
+        minFacePresenceConfidence: 0.35,
+        minTrackingConfidence: 0.35
+      });
+      this.isModelLoading = false;
       return true;
     } catch (err) {
-      console.error("Eye camera start error:", err);
-      this.statusEl.className = '';
-      alert("インカメラの起動に失敗しました。カメラ権限を確認してください。");
+      this.isModelLoading = false;
+      console.error('FaceLandmarker load error:', err);
+      return false;
+    }
+  },
+
+  async startEyeCamera(onUpdate, onError) {
+    this.onUpdateCallback = onUpdate;
+    this.onErrorCallback = onError;
+    this.stopOutCamera();
+
+    const videoEl = document.getElementById('webcam');
+    const statusEl = document.getElementById('status-indicator');
+    if (statusEl) statusEl.className = 'loading';
+
+    try {
+      const modelOk = await this.ensureModel();
+      if (!modelOk) {
+        throw new Error('視線認識モデルの読み込みに失敗しました。通信環境を確認してください。');
+      }
+
+      if (!this.stream) {
+        this.stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: 'user', width: { ideal: 320 }, height: { ideal: 240 } },
+          audio: false
+        });
+      }
+      videoEl.srcObject = this.stream;
+      await videoEl.play();
+
+      this.isEyeActive = true;
+      this.lastVideoTime = -1;
+      document.body.classList.add('gaze-active');
+      if (statusEl) statusEl.className = 'active';
+
+      this.resetCalibration();
+      this.loop();
+      return true;
+    } catch (err) {
+      console.error('Camera/Model start error:', err);
+      this.stopEyeCamera();
+      alert('カメラを起動できませんでした。ブラウザのカメラ許可設定を確認してください。');
+      if (this.onErrorCallback) this.onErrorCallback(err);
       return false;
     }
   },
 
   stopEyeCamera() {
-    if (this.camera) {
-      try { this.camera.stop(); } catch(e) {}
-    }
-    if (this.videoEl && this.videoEl.srcObject) {
-      this.videoEl.srcObject.getTracks().forEach(t => t.stop());
-      this.videoEl.srcObject = null;
-    }
     this.isEyeActive = false;
-    document.body.classList.remove('camera-on');
-    if (this.statusEl) this.statusEl.className = '';
+    this.autoCalibState = 'idle';
+    if (this.rafId) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+    if (this.stream) {
+      this.stream.getTracks().forEach(t => t.stop());
+      this.stream = null;
+    }
+    const videoEl = document.getElementById('webcam');
+    if (videoEl) videoEl.srcObject = null;
+
+    const statusEl = document.getElementById('status-indicator');
+    if (statusEl) statusEl.className = '';
+
+    document.body.classList.remove('gaze-active');
+    this.hideCalibOverlay();
   },
 
+  resetCalibration() {
+    if (!this.isEyeActive) return;
+    this.autoCalibState = 'waiting';
+    this.calibStartTime = 0;
+    this.calibSamplesX = [];
+    this.calibSamplesY = [];
+    this.smoothedGazeScore = 0;
+    this.smoothedGazeY = 0;
+    this.faceLostTime = 0;
+    this.updateCalibOverlay('waiting', 0);
+  },
+
+  updateCalibOverlay(state, progress) {
+    const overlay = document.getElementById('calib-focus-overlay');
+    const ring = document.getElementById('calib-progress-ring');
+    const prompt = document.getElementById('calib-prompt-text');
+    if (!overlay || !ring || !prompt) return;
+
+    if (state === 'waiting' || state === 'sampling') {
+      overlay.classList.add('visible');
+      const deg = Math.round(this.clamp(0, 1, progress) * 360);
+      ring.style.background = `conic-gradient(var(--highlight) ${deg}deg, transparent ${deg}deg)`;
+      prompt.textContent = state === 'waiting' ? 'ここを見てね' : 'そのまま まっすぐ！';
+    } else {
+      overlay.classList.remove('visible');
+      ring.style.background = 'conic-gradient(var(--highlight) 0deg, transparent 0deg)';
+    }
+  },
+
+  hideCalibOverlay() {
+    const overlay = document.getElementById('calib-focus-overlay');
+    if (overlay) overlay.classList.remove('visible');
+  },
+
+  loop() {
+    if (!this.isEyeActive) return;
+    const videoEl = document.getElementById('webcam');
+
+    if (videoEl && videoEl.readyState >= 2 && videoEl.currentTime !== this.lastVideoTime) {
+      this.lastVideoTime = videoEl.currentTime;
+      const now = performance.now();
+      const results = this.faceLandmarker.detectForVideo(videoEl, now);
+      this.processResults(results, now);
+    }
+
+    this.rafId = requestAnimationFrame(() => this.loop());
+  },
+
+  processResults(results, now) {
+    const hasFace = results && results.faceLandmarks && results.faceLandmarks.length > 0;
+
+    if (!hasFace) {
+      if (this.autoCalibState === 'sampling') {
+        this.autoCalibState = 'waiting';
+        this.calibSamplesX = [];
+        this.calibSamplesY = [];
+        this.updateCalibOverlay('waiting', 0);
+      } else if (this.autoCalibState === 'done') {
+        if (this.faceLostTime === 0) {
+          this.faceLostTime = now;
+        } else if (now - this.faceLostTime >= this.FACE_LOST_RECALIB_MS) {
+          this.resetCalibration();
+        }
+      }
+
+      if (this.onUpdateCallback) {
+        this.onUpdateCallback({
+          hasFace: false,
+          calibState: this.autoCalibState,
+          scoreX: 0,
+          scoreY: 0,
+          directionLR: 'center'
+        });
+      }
+      return;
+    }
+
+    // 顔検出あり
+    this.faceLostTime = 0;
+    const lm = results.faceLandmarks[0];
+    const blendshapes = (results.faceBlendshapes && results.faceBlendshapes[0])
+      ? results.faceBlendshapes[0].categories
+      : [];
+
+    const getBlend = (name) => {
+      const item = blendshapes.find(c => c.categoryName === name);
+      return item ? item.score : 0;
+    };
+
+    // 1. 頭部左右向き (Head yaw: primary signal)
+    const leftCheekX = lm[234].x;
+    const rightCheekX = lm[454].x;
+    const faceWidth = Math.max(0.05, Math.abs(rightCheekX - leftCheekX));
+    const faceCenterX = (leftCheekX + rightCheekX) / 2;
+    const headYawScore = -((lm[1].x - faceCenterX) / faceWidth) * 2.8;
+
+    // 2. 頭部傾き (Head tilt / roll: assist signal)
+    const headTiltScore = -((lm[263].y - lm[33].y) / Math.max(0.04, Math.abs(lm[263].x - lm[33].x))) * 0.65;
+
+    // 3. 視線ブレンドシェイプ (Eye gaze: secondary signal)
+    const lookLeft = (getBlend('eyeLookOutLeft') + getBlend('eyeLookInRight')) / 2;
+    const lookRight = (getBlend('eyeLookOutRight') + getBlend('eyeLookInLeft')) / 2;
+    const eyeScore = (lookRight - lookLeft) * 2.1;
+    const eyeConfidenceWeight = Math.abs(lookRight - lookLeft) < 0.08 ? 0.15 : 0.35;
+
+    // 4. ワイドクランプ (±1.8)
+    const combinedRaw = this.clamp(
+      -1.8,
+      1.8,
+      eyeScore * eyeConfidenceWeight + headYawScore * 0.85 + headTiltScore * 0.25
+    );
+
+    // 上下方向スコア（じゃんけんY字・4分割用）
+    const foreheadY = lm[10].y;
+    const chinY = lm[152].y;
+    const faceHeight = Math.max(0.05, Math.abs(chinY - foreheadY));
+    const faceCenterY = (foreheadY + chinY) / 2;
+    const headPitchScore = ((lm[1].y - faceCenterY) / faceHeight) * 2.8;
+    const lookUp = (getBlend('eyeLookUpLeft') + getBlend('eyeLookUpRight')) / 2;
+    const lookDown = (getBlend('eyeLookDownLeft') + getBlend('eyeLookDownRight')) / 2;
+    const eyeScoreY = (lookDown - lookUp) * 1.8;
+    const combinedRawY = this.clamp(-1.8, 1.8, eyeScoreY * 0.25 + headPitchScore * 0.9);
+
+    // 0.5秒自動正面キャリブレーション ステートマシン
+    if (this.autoCalibState === 'waiting') {
+      this.autoCalibState = 'sampling';
+      this.calibStartTime = now;
+      this.calibSamplesX = [combinedRaw];
+      this.calibSamplesY = [combinedRawY];
+      AudioEngine.playCalibStart();
+      this.updateCalibOverlay('sampling', 0);
+      if (this.onUpdateCallback) {
+        this.onUpdateCallback({ hasFace: true, calibState: 'sampling', scoreX: 0, scoreY: 0, directionLR: 'center' });
+      }
+      return;
+    }
+
+    if (this.autoCalibState === 'sampling') {
+      this.calibSamplesX.push(combinedRaw);
+      this.calibSamplesY.push(combinedRawY);
+      const elapsed = now - this.calibStartTime;
+      const progress = this.clamp(0, 1, elapsed / this.AUTO_CALIB_DURATION_MS);
+      this.updateCalibOverlay('sampling', progress);
+
+      if (elapsed >= this.AUTO_CALIB_DURATION_MS && this.calibSamplesX.length >= 3) {
+        this.gazeBaselineOffset = this.trimmedMean(this.calibSamplesX);
+        this.gazeBaselineOffsetY = this.trimmedMean(this.calibSamplesY);
+        this.smoothedGazeScore = 0;
+        this.smoothedGazeY = 0;
+        this.autoCalibState = 'done';
+        this.updateCalibOverlay('done', 1);
+        AudioEngine.playCalibDone();
+      } else {
+        if (this.onUpdateCallback) {
+          this.onUpdateCallback({ hasFace: true, calibState: 'sampling', scoreX: 0, scoreY: 0, directionLR: 'center' });
+        }
+        return;
+      }
+    }
+
+    // 5. 相対オフセット減算＆スムージング
+    const calibratedScore = this.clamp(-1, 1, combinedRaw - this.gazeBaselineOffset);
+    this.smoothedGazeScore = this.smoothedGazeScore * 0.6 + calibratedScore * 0.4;
+
+    const calibratedY = this.clamp(-1, 1, combinedRawY - this.gazeBaselineOffsetY);
+    this.smoothedGazeY = this.smoothedGazeY * 0.6 + calibratedY * 0.4;
+
+    // 6. 左右閾値判定
+    let directionLR = 'center';
+    if (this.smoothedGazeScore < -this.GAZE_LR_THRESHOLD) directionLR = 'left';
+    else if (this.smoothedGazeScore > this.GAZE_LR_THRESHOLD) directionLR = 'right';
+
+    if (this.onUpdateCallback) {
+      this.onUpdateCallback({
+        hasFace: true,
+        calibState: 'done',
+        scoreX: this.smoothedGazeScore,
+        scoreY: this.smoothedGazeY,
+        directionLR
+      });
+    }
+  },
+
+  // --- アウトカメラ制御（写真撮影用） ---
   async startOutCamera(feedVideoEl) {
     this.stopEyeCamera();
     try {
       this.outStream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 } },
+        video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
         audio: false
       });
       feedVideoEl.srcObject = this.outStream;
       await feedVideoEl.play();
       return true;
     } catch (err) {
-      console.error("Out camera start error:", err);
-      alert("アウトカメラ（背面）の起動に失敗しました。");
+      console.error('Out camera start error:', err);
+      alert('アウトカメラ（背面）の起動に失敗しました。カメラ権限を確認してください。');
       return false;
     }
   },
@@ -137,45 +411,12 @@ const EyeEngine = {
   stopAllCameras() {
     this.stopEyeCamera();
     this.stopOutCamera();
-  },
-
-  onResults(results) {
-    if (!this.isEyeActive || !results.multiFaceLandmarks || results.multiFaceLandmarks.length === 0) {
-      if (this.onGazeCallback) this.onGazeCallback({ isDetected: false, x: 0, y: 0, r: 0, deg: 0 });
-      return;
-    }
-
-    const landmarks = results.multiFaceLandmarks[0];
-    const nose = landmarks[1];
-    const leftEar = landmarks[234];
-    const rightEar = landmarks[454];
-    const chin = landmarks[152];
-    const forehead = landmarks[10];
-
-    const faceWidth = Math.abs(rightEar.x - leftEar.x);
-    const horizontalRatio = (nose.x - leftEar.x) / faceWidth;
-    const faceHeight = Math.abs(chin.y - forehead.y);
-    const verticalRatio = (nose.y - forehead.y) / faceHeight;
-
-    const rightIris = landmarks[468];
-    const leftIris = landmarks[473];
-    let irisH = 0.5;
-    if (rightIris && leftIris) {
-      const rRatio = (rightIris.x - landmarks[33].x) / (landmarks[133].x - landmarks[33].x);
-      const lRatio = (leftIris.x - landmarks[362].x) / (landmarks[263].x - landmarks[362].x);
-      irisH = (rRatio + lRatio) / 2;
-    }
-
-    // ユーザー視点ベクトル (x: 左マイナス/右プラス, y: 上マイナス/下プラス)
-    const x = -((horizontalRatio - 0.5) * 2.2 + (irisH - 0.5) * 1.5);
-    const y = (verticalRatio - 0.58) * 2.5;
-    const r = Math.sqrt(x * x + y * y);
-
-    let deg = Math.atan2(x, -y) * (180 / Math.PI);
-    if (deg < 0) deg += 360;
-
-    if (this.onGazeCallback) {
-      this.onGazeCallback({ isDetected: true, x, y, r, deg });
-    }
   }
 };
+
+// 画面回転時に視線入力中なら自動再キャリブレーション
+window.addEventListener('orientationchange', () => {
+  if (EyeEngine.isEyeActive) {
+    setTimeout(() => EyeEngine.resetCalibration(), 250);
+  }
+});

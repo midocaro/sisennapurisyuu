@@ -4,9 +4,6 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
   <title>視線トレーニング＆返事アプリ</title>
-  <!-- MediaPipe Face Mesh & Camera Utils (CDN) -->
-  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
-  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/face_mesh.js" crossorigin="anonymous"></script>
   <style>
     :root {
       --bg-color: #0b1120;
@@ -40,61 +37,109 @@
       top: 0;
       left: 0;
       width: 100%;
-      height: 48px;
-      padding: 0 16px;
+      height: 52px;
+      padding: 0 14px;
       display: flex;
       align-items: center;
       justify-content: space-between;
       z-index: 1000;
-      background: rgba(11, 17, 32, 0.95);
+      background: rgba(11, 17, 32, 0.96);
       border-bottom: 1px solid #1e293b;
+      gap: 8px;
     }
     .back-btn {
       background: #334155;
       color: var(--text);
       border: 1px solid rgba(255, 255, 255, 0.2);
       border-radius: 8px;
-      padding: 6px 14px;
+      padding: 7px 14px;
       font-size: 14px;
       font-weight: 700;
       cursor: pointer;
       display: flex;
       align-items: center;
       gap: 6px;
-      transition: background 0.2s;
+      white-space: nowrap;
     }
     .back-btn:hover { background: #475569; }
+
     .header-controls {
       display: flex;
       align-items: center;
-      gap: 16px;
+      gap: 10px;
+      flex-wrap: wrap;
+      justify-content: flex-end;
     }
-    .toggle-label {
-      font-size: 14px;
-      color: #94a3b8;
+    .gaze-ctrl-group {
+      display: none;
+      align-items: center;
+      gap: 8px;
+    }
+    body.in-play-screen .gaze-ctrl-group {
+      display: flex;
+    }
+    .ctrl-btn {
+      border: none;
+      border-radius: 8px;
+      padding: 7px 13px;
+      font-size: 13px;
+      font-weight: 700;
+      cursor: pointer;
       display: flex;
       align-items: center;
-      gap: 6px;
-      cursor: pointer;
+      gap: 5px;
+      white-space: nowrap;
+      transition: background 0.15s, transform 0.1s;
     }
-    .toggle-label input { cursor: pointer; width: 16px; height: 16px; }
+    .ctrl-btn:active { transform: scale(0.97); }
+    .btn-gaze-toggle {
+      background: #0284c7;
+      color: #fff;
+    }
+    body.gaze-active .btn-gaze-toggle {
+      background: #f59e0b;
+      color: #0b1120;
+    }
+    .btn-recalib {
+      display: none;
+      background: #334155;
+      color: #f8fafc;
+      border: 1px solid #475569;
+    }
+    body.gaze-active .btn-recalib {
+      display: flex;
+    }
+    .toggle-label {
+      font-size: 13px;
+      color: #cbd5e1;
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .toggle-label input { cursor: pointer; width: 15px; height: 15px; }
 
-    /* カメラ小窓（視線追跡） */
+    /* カメラ小窓（視線入力ON時のみ表示・鏡像プレビュー） */
     #camera-preview-wrap {
       position: fixed;
       bottom: 12px;
       right: 12px;
-      width: 120px;
-      height: 90px;
+      width: 112px;
+      height: 84px;
       border-radius: 8px;
       overflow: hidden;
       border: 2px solid #334155;
       background: #000;
-      z-index: 999;
-      opacity: 0.75;
-      display: flex;
+      z-index: 950;
+      opacity: 0.8;
+      display: none;
       align-items: center;
       justify-content: center;
+      pointer-events: none;
+    }
+    body.gaze-active #camera-preview-wrap {
+      display: flex;
     }
     #webcam {
       width: 100%;
@@ -114,21 +159,13 @@
     }
     #status-indicator.active { background: #22c55e; }
     #status-indicator.loading { background: #f59e0b; }
-    #camera-off-msg {
-      position: absolute;
-      font-size: 11px;
-      color: #94a3b8;
-      text-align: center;
-      pointer-events: none;
-    }
-    body.camera-on #camera-off-msg { display: none; }
 
     /* 画面切り替え共通 */
     .screen {
       display: none !important;
       width: 100dvw;
-      height: calc(100dvh - 48px);
-      margin-top: 48px;
+      height: calc(100dvh - 52px);
+      margin-top: 52px;
       position: absolute;
       top: 0;
       left: 0;
@@ -230,13 +267,169 @@
     .sub-btn.span-2 { grid-column: span 2; }
 
     /* プレイ画面 */
-    #play-screen { position: relative; }
-    #targets-container {
+    #play-screen {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+    }
+
+    /* 3-3. 教員用コンパクト矢印スライダー（◀ ● ▶） */
+    #teacher-gaze-bar {
+      display: none;
+      width: 100%;
+      padding: 6px 16px;
+      background: rgba(15, 23, 42, 0.92);
+      border-bottom: 1px solid #1e293b;
+      align-items: center;
+      justify-content: center;
+      gap: 14px;
+      z-index: 20;
+      flex-shrink: 0;
+    }
+    body.gaze-active #teacher-gaze-bar {
+      display: flex;
+    }
+    .slider-wrap {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      width: min(340px, 52dvw);
+    }
+    .slider-arrow {
+      font-size: 16px;
+      font-weight: 800;
+      color: #64748b;
+      transition: color 0.1s, transform 0.1s;
+    }
+    .slider-arrow.active {
+      color: var(--highlight);
+      transform: scale(1.25);
+    }
+    .slider-track {
+      position: relative;
+      flex: 1;
+      height: 12px;
+      background: #1e293b;
+      border-radius: 999px;
+      border: 1px solid #334155;
+      overflow: hidden;
+    }
+    .slider-center-mark {
+      position: absolute;
+      left: 50%;
+      top: 0;
+      bottom: 0;
+      width: 2px;
+      background: #64748b;
+      transform: translateX(-50%);
+      z-index: 2;
+    }
+    .slider-thresh-mark {
       position: absolute;
       top: 0;
-      left: 0;
+      bottom: 0;
+      width: 1px;
+      background: rgba(250, 204, 21, 0.45);
+      z-index: 2;
+    }
+    .slider-fill {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      left: 50%;
+      width: 0%;
+      background: var(--accent);
+      transition: background 0.1s;
+    }
+    .slider-fill.triggered {
+      background: var(--highlight);
+    }
+    .slider-dot {
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      background: #f8fafc;
+      transform: translate(-50%, -50%);
+      z-index: 3;
+      box-shadow: 0 0 4px rgba(0,0,0,0.8);
+    }
+    .slider-dot.triggered {
+      background: var(--highlight);
+    }
+    #gaze-status-text {
+      font-size: 13px;
+      font-weight: 700;
+      color: #cbd5e1;
+      min-width: 125px;
+      text-align: left;
+    }
+
+    /* 3-2. 中央フォーカスアニメーション（0.5秒キャリブレーション中） */
+    #calib-focus-overlay {
+      position: absolute;
+      inset: 0;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 50;
+      pointer-events: none;
+    }
+    #calib-focus-overlay.visible {
+      display: flex;
+    }
+    .calib-ring-box {
+      position: relative;
+      width: 190px;
+      height: 190px;
+      border-radius: 50%;
+      background: rgba(15, 23, 42, 0.92);
+      border: 3px solid rgba(56, 189, 248, 0.4);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      box-shadow: 0 0 36px rgba(0, 0, 0, 0.85);
+    }
+    .calib-progress-ring {
+      position: absolute;
+      inset: -6px;
+      border-radius: 50%;
+      background: conic-gradient(var(--highlight) 0deg, transparent 0deg);
+      -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 8px), #000 calc(100% - 7px));
+      mask: radial-gradient(farthest-side, transparent calc(100% - 8px), #000 calc(100% - 7px));
+    }
+    .calib-ripple {
+      position: absolute;
+      inset: -14px;
+      border-radius: 50%;
+      border: 2px solid var(--accent);
+      animation: calibPulse 1.4s infinite ease-out;
+      opacity: 0;
+    }
+    @keyframes calibPulse {
+      0% { transform: scale(0.92); opacity: 0.75; }
+      100% { transform: scale(1.22); opacity: 0; }
+    }
+    .calib-icon {
+      font-size: 46px;
+      line-height: 1.1;
+    }
+    .calib-prompt {
+      margin-top: 6px;
+      font-size: 14px;
+      font-weight: 800;
+      color: var(--highlight);
+      text-align: center;
+    }
+
+    #targets-container {
+      position: relative;
+      flex: 1;
       width: 100%;
-      height: 100%;
+      overflow: hidden;
     }
 
     /* 左右2分割 */
@@ -244,10 +437,14 @@
       display: flex;
       width: 100%;
       height: 100%;
-      padding: clamp(8px, 1.5dvw, 16px);
-      gap: clamp(8px, 1.5dvw, 16px);
+      padding: clamp(10px, 1.8dvw, 20px);
+      gap: clamp(12px, 2dvw, 24px);
     }
-    .layout-split-2 .target-box { flex: 1; height: 100%; }
+    .layout-split-2 .target-box {
+      flex: 1;
+      height: 100%;
+      transition: transform 0.14s ease-out, filter 0.14s ease-out, opacity 0.14s ease-out, border-color 0.15s;
+    }
 
     /* じゃんけん Y字3分割 */
     .janken-container {
@@ -263,6 +460,7 @@
       width: 100%;
       height: 100%;
       background: #172033;
+      cursor: pointer;
       transition: background 0.2s;
     }
     .janken-sector[data-zone="TOP"] {
@@ -270,7 +468,7 @@
       display: flex;
       justify-content: center;
       align-items: flex-start;
-      padding-top: clamp(16px, 4dvh, 48px);
+      padding-top: clamp(14px, 3.5dvh, 42px);
     }
     .janken-sector[data-zone="LEFT"] {
       clip-path: polygon(50% 50%, 0% 0%, 0% 100%, 50% 100%);
@@ -278,7 +476,7 @@
       justify-content: flex-start;
       align-items: flex-end;
       padding-left: clamp(16px, 6dvw, 64px);
-      padding-bottom: clamp(16px, 6dvh, 56px);
+      padding-bottom: clamp(16px, 5dvh, 52px);
     }
     .janken-sector[data-zone="RIGHT"] {
       clip-path: polygon(50% 50%, 50% 100%, 100% 100%, 100% 0%);
@@ -286,7 +484,7 @@
       justify-content: flex-end;
       align-items: flex-end;
       padding-right: clamp(16px, 6dvw, 64px);
-      padding-bottom: clamp(16px, 6dvh, 56px);
+      padding-bottom: clamp(16px, 5dvh, 52px);
     }
     .janken-lines {
       position: absolute;
@@ -302,8 +500,8 @@
       top: 50%;
       left: 50%;
       transform: translate(-50%, -50%);
-      width: clamp(80px, 14dvh, 120px);
-      height: clamp(80px, 14dvh, 120px);
+      width: clamp(76px, 13dvh, 114px);
+      height: clamp(76px, 13dvh, 114px);
       border-radius: 50%;
       background: #0b1120;
       border: 3px dashed #475569;
@@ -331,14 +529,14 @@
       flex-direction: column;
       align-items: center;
       justify-content: center;
-      border: 3px solid #1e293b;
-      border-radius: clamp(12px, 2dvw, 24px);
+      border: 3px solid #334155;
+      border-radius: clamp(14px, 2dvw, 24px);
       background: var(--card-bg);
       font-size: clamp(40px, 8dvw, 84px);
       font-weight: 800;
       color: var(--text);
       overflow: hidden;
-      transition: transform 0.15s, border-color 0.15s, background 0.15s;
+      cursor: pointer;
     }
     .janken-content-card {
       background: rgba(30, 41, 59, 0.95);
@@ -363,7 +561,6 @@
     }
     .target-box.focused {
       border-color: var(--accent);
-      transform: scale(0.99);
     }
     .target-box.triggered,
     .janken-sector.triggered .janken-content-card {
@@ -433,6 +630,7 @@
       height: 82%;
       object-fit: contain;
       border-radius: 12px;
+      pointer-events: none;
     }
 
     /* 写真撮影画面 */
@@ -505,6 +703,23 @@
       font-size: 12px;
       cursor: pointer;
     }
+
+    /* 小型横画面タブレット用調整 */
+    @media (max-height: 760px) {
+      #teacher-gaze-bar {
+        padding: 4px 12px;
+      }
+      .calib-ring-box {
+        width: 148px;
+        height: 148px;
+      }
+      .calib-icon {
+        font-size: 36px;
+      }
+      .calib-prompt {
+        font-size: 12px;
+      }
+    }
   </style>
 </head>
 <body>
@@ -513,18 +728,21 @@
   <header>
     <button class="back-btn" id="btn-back" onclick="AppRouter.goBack()">◀ もどる</button>
     <div class="header-controls">
-      <label class="toggle-label">
-        <input type="checkbox" id="toggle-gauge" checked onchange="AppRouter.toggleGauge(this.checked)">
-        ゲージ表示
-      </label>
+      <div class="gaze-ctrl-group">
+        <button class="ctrl-btn btn-recalib" id="btn-recalib" onclick="EyeEngine.resetCalibration()">🎯 正面リセット</button>
+        <button class="ctrl-btn btn-gaze-toggle" id="btn-gaze-toggle" onclick="ReplyApp.toggleGazeMode()">👁️ 視線入力にする</button>
+        <label class="toggle-label">
+          <input type="checkbox" id="toggle-gauge" checked onchange="AppRouter.toggleGauge(this.checked)">
+          ゲージ表示
+        </label>
+      </div>
     </div>
   </header>
 
-  <!-- 視線認識カメラ小窓 -->
+  <!-- 視線認識カメラ小窓（視線入力ON時のみ表示） -->
   <div id="camera-preview-wrap">
     <video id="webcam" playsinline autoplay muted></video>
     <div id="status-indicator"></div>
-    <span id="camera-off-msg">カメラ停止中</span>
   </div>
 
   <!-- 1. メインホーム画面（カテゴリ一覧） -->
@@ -577,8 +795,34 @@
     </div>
   </div>
 
-  <!-- 3. 視線プレイ画面 -->
+  <!-- 3. 視線・タッチ プレイ画面 -->
   <div id="play-screen" class="screen">
+    <!-- 教員用コンパクト矢印スライダー -->
+    <div id="teacher-gaze-bar">
+      <div class="slider-wrap">
+        <span class="slider-arrow" id="slider-arrow-left">◀</span>
+        <div class="slider-track">
+          <div class="slider-thresh-mark" style="left: 36.8%;"></div>
+          <div class="slider-center-mark"></div>
+          <div class="slider-thresh-mark" style="left: 63.2%;"></div>
+          <div class="slider-fill" id="slider-fill"></div>
+          <div class="slider-dot" id="slider-dot"></div>
+        </div>
+        <span class="slider-arrow" id="slider-arrow-right">▶</span>
+      </div>
+      <div id="gaze-status-text">顔を探しています…</div>
+    </div>
+
+    <!-- 中央フォーカスアニメーション（0.5秒キャリブレーション中） -->
+    <div id="calib-focus-overlay">
+      <div class="calib-ring-box">
+        <div class="calib-ripple"></div>
+        <div class="calib-progress-ring" id="calib-progress-ring"></div>
+        <div class="calib-icon">👀</div>
+        <div class="calib-prompt" id="calib-prompt-text">ここを見てね</div>
+      </div>
+    </div>
+
     <div id="targets-container"></div>
   </div>
 
@@ -589,7 +833,7 @@
       <video id="photo-out-feed" playsinline autoplay muted></video>
       <div class="btn-row">
         <button class="action-btn" onclick="ReplyApp.snapPhoto()">撮影する</button>
-        <button class="action-btn secondary" id="btn-play-photo" onclick="ReplyApp.startPhotoMode()" disabled>決定（視線で選ぶ）</button>
+        <button class="action-btn secondary" id="btn-play-photo" onclick="ReplyApp.startPhotoMode()" disabled>決定（選択画面へ）</button>
       </div>
       <p style="font-size:13px; color:#94a3b8;" id="photo-count-info">現在: 0枚（最低2枚必要）</p>
     </div>
@@ -604,12 +848,27 @@
     // --- 画面ルーター管理 ---
     const AppRouter = {
       currentScreen: 'home-screen',
+      lastTransitionTime: 0,
+      TOUCH_COOLDOWN_MS: 1000,
+
+      canInteract() {
+        return (performance.now() - this.lastTransitionTime) >= this.TOUCH_COOLDOWN_MS;
+      },
+
       showScreen(id) {
         this.currentScreen = id;
+        this.lastTransitionTime = performance.now();
         document.querySelectorAll('.screen').forEach(s => s.classList.remove('active'));
         const target = document.getElementById(id);
         if (target) target.classList.add('active');
+
+        if (id === 'play-screen') {
+          document.body.classList.add('in-play-screen');
+        } else {
+          document.body.classList.remove('in-play-screen');
+        }
       },
+
       goBack() {
         if (this.currentScreen === 'play-screen' || this.currentScreen === 'photo-setup-screen') {
           ReplyApp.stop();
@@ -620,6 +879,7 @@
           this.showScreen('home-screen');
         }
       },
+
       toggleGauge(show) {
         if (show) document.body.classList.remove('hide-gauge');
         else document.body.classList.add('hide-gauge');
