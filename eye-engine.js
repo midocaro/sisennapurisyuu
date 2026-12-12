@@ -56,8 +56,9 @@ const EyeEngine = {
 
   // 状態
   faceLandmarker: null,
-  isModelLoading: false,
+  modelLoadPromise: null,
   isEyeActive: false,
+  startRequestId: 0,
   stream: null,
   outStream: null,
   rafId: null,
@@ -105,81 +106,119 @@ const EyeEngine = {
     } catch (e) {}
   },
 
+  async createLandmarker(filesetResolver, FaceLandmarker, delegate) {
+    return await FaceLandmarker.createFromOptions(filesetResolver, {
+      baseOptions: {
+        modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task',
+        delegate
+      },
+      runningMode: 'VIDEO',
+      numFaces: 1,
+      outputFaceBlendshapes: true,
+      minFaceDetectionConfidence: 0.35,
+      minFacePresenceConfidence: 0.35,
+      minTrackingConfidence: 0.35
+    });
+  },
+
   async ensureModel() {
     if (this.faceLandmarker) return true;
-    if (this.isModelLoading) return false;
-    this.isModelLoading = true;
-    try {
-      const vision = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs');
-      const { FilesetResolver, FaceLandmarker } = vision;
-      const filesetResolver = await FilesetResolver.forVisionTasks(
-        'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm'
-      );
-      this.faceLandmarker = await FaceLandmarker.createFromOptions(filesetResolver, {
-        baseOptions: {
-          modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task',
-          delegate: 'GPU'
-        },
-        runningMode: 'VIDEO',
-        numFaces: 1,
-        outputFaceBlendshapes: true,
-        minFaceDetectionConfidence: 0.35,
-        minFacePresenceConfidence: 0.35,
-        minTrackingConfidence: 0.35
-      });
-      this.isModelLoading = false;
-      return true;
-    } catch (err) {
-      this.isModelLoading = false;
-      console.error('FaceLandmarker load error:', err);
-      return false;
-    }
+    if (this.modelLoadPromise) return this.modelLoadPromise;
+
+    this.modelLoadPromise = (async () => {
+      try {
+        const vision = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs');
+        const { FilesetResolver, FaceLandmarker } = vision;
+        const filesetResolver = await FilesetResolver.forVisionTasks(
+          'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm'
+        );
+        try {
+          this.faceLandmarker = await this.createLandmarker(filesetResolver, FaceLandmarker, 'GPU');
+        } catch (gpuErr) {
+          console.warn('GPU delegate unavailable, falling back to CPU:', gpuErr);
+          this.faceLandmarker = await this.createLandmarker(filesetResolver, FaceLandmarker, 'CPU');
+        }
+        return true;
+      } catch (err) {
+        console.error('FaceLandmarker load error:', err);
+        return false;
+      } finally {
+        this.modelLoadPromise = null;
+      }
+    })();
+
+    return this.modelLoadPromise;
   },
 
   async startEyeCamera(onUpdate, onError) {
+    const reqId = ++this.startRequestId;
     this.onUpdateCallback = onUpdate;
     this.onErrorCallback = onError;
     this.stopOutCamera();
 
     const videoEl = document.getElementById('webcam');
     const statusEl = document.getElementById('status-indicator');
+    document.body.classList.add('gaze-loading');
     if (statusEl) statusEl.className = 'loading';
 
+    let acquiredStream = null;
     try {
       const modelOk = await this.ensureModel();
+      if (reqId !== this.startRequestId) return false;
       if (!modelOk) {
         throw new Error('視線認識モデルの読み込みに失敗しました。通信環境を確認してください。');
       }
 
       if (!this.stream) {
-        this.stream = await navigator.mediaDevices.getUserMedia({
+        acquiredStream = await navigator.mediaDevices.getUserMedia({
           video: { facingMode: 'user', width: { ideal: 320 }, height: { ideal: 240 } },
           audio: false
         });
+        if (reqId !== this.startRequestId) {
+          acquiredStream.getTracks().forEach(t => t.stop());
+          return false;
+        }
+        this.stream = acquiredStream;
       }
+
+      videoEl.setAttribute('playsinline', '');
+      videoEl.muted = true;
       videoEl.srcObject = this.stream;
       await videoEl.play();
 
+      if (reqId !== this.startRequestId) {
+        this.stopEyeCamera();
+        return false;
+      }
+
       this.isEyeActive = true;
       this.lastVideoTime = -1;
+      document.body.classList.remove('gaze-loading');
       document.body.classList.add('gaze-active');
       if (statusEl) statusEl.className = 'active';
 
       this.resetCalibration();
+      if (this.rafId) cancelAnimationFrame(this.rafId);
       this.loop();
       return true;
     } catch (err) {
+      if (acquiredStream) {
+        acquiredStream.getTracks().forEach(t => t.stop());
+      }
+      if (reqId !== this.startRequestId) return false;
       console.error('Camera/Model start error:', err);
       this.stopEyeCamera();
-      alert('カメラを起動できませんでした。ブラウザのカメラ許可設定を確認してください。');
+      alert('カメラまたは視線認識を起動できませんでした。ブラウザのカメラ許可設定と通信環境を確認してください。');
       if (this.onErrorCallback) this.onErrorCallback(err);
       return false;
     }
   },
 
   stopEyeCamera() {
+    this.startRequestId++;
     this.isEyeActive = false;
     this.autoCalibState = 'idle';
+    this.onUpdateCallback = null;
     if (this.rafId) {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
@@ -194,7 +233,7 @@ const EyeEngine = {
     const statusEl = document.getElementById('status-indicator');
     if (statusEl) statusEl.className = '';
 
-    document.body.classList.remove('gaze-active');
+    document.body.classList.remove('gaze-loading', 'gaze-active');
     this.hideCalibOverlay();
   },
 
@@ -236,14 +275,26 @@ const EyeEngine = {
     if (!this.isEyeActive) return;
     const videoEl = document.getElementById('webcam');
 
-    if (videoEl && videoEl.readyState >= 2 && videoEl.currentTime !== this.lastVideoTime) {
+    if (
+      videoEl &&
+      this.faceLandmarker &&
+      videoEl.readyState >= 2 &&
+      videoEl.videoWidth > 0 &&
+      videoEl.currentTime !== this.lastVideoTime
+    ) {
       this.lastVideoTime = videoEl.currentTime;
       const now = performance.now();
-      const results = this.faceLandmarker.detectForVideo(videoEl, now);
-      this.processResults(results, now);
+      try {
+        const results = this.faceLandmarker.detectForVideo(videoEl, now);
+        this.processResults(results, now);
+      } catch (err) {
+        console.warn('detectForVideo frame error:', err);
+      }
     }
 
-    this.rafId = requestAnimationFrame(() => this.loop());
+    if (this.isEyeActive) {
+      this.rafId = requestAnimationFrame(() => this.loop());
+    }
   },
 
   processResults(results, now) {

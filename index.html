@@ -96,6 +96,10 @@
       background: #0284c7;
       color: #fff;
     }
+    body.gaze-loading .btn-gaze-toggle {
+      background: #64748b;
+      color: #f8fafc;
+    }
     body.gaze-active .btn-gaze-toggle {
       background: #f59e0b;
       color: #0b1120;
@@ -286,6 +290,7 @@
       z-index: 20;
       flex-shrink: 0;
     }
+    body.gaze-loading #teacher-gaze-bar,
     body.gaze-active #teacher-gaze-bar {
       display: flex;
     }
@@ -363,7 +368,7 @@
       font-size: 13px;
       font-weight: 700;
       color: #cbd5e1;
-      min-width: 125px;
+      min-width: 140px;
       text-align: left;
     }
 
