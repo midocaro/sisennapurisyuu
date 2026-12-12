@@ -1,6 +1,9 @@
 /**
- * 視線・頭部姿勢入力 共通エンジン
+ * 視線・頭部姿勢入力 共通エンジン (v3)
  * MediaPipe FaceLandmarker + 0.5秒自動正面キャリブレーション
+ * - 単調増加タイムスタンプ保証
+ * - GPU初期化 / 推論時エラーでのCPU自動フォールバック
+ * - 起動キャンセル時の完全ガード
  */
 const AudioEngine = {
   ctx: null,
@@ -47,22 +50,30 @@ const AudioEngine = {
 };
 
 const EyeEngine = {
+  VERSION: 'v3',
+
   // 定数
   GAZE_LR_THRESHOLD: 0.09,
-  GAZE_VERT_THRESHOLD: 0.11,
   GAZE_SLIDER_FULL_SCALE: 0.30,
   AUTO_CALIB_DURATION_MS: 500,
   FACE_LOST_RECALIB_MS: 800,
 
   // 状態
+  filesetResolver: null,
+  FaceLandmarkerClass: null,
   faceLandmarker: null,
+  activeDelegate: 'GPU',
   modelLoadPromise: null,
+  isSwitchingToCpu: false,
+  consecutiveFrameErrors: 0,
+
   isEyeActive: false,
   startRequestId: 0,
   stream: null,
   outStream: null,
   rafId: null,
   lastVideoTime: -1,
+  lastTimestampMs: 0,
 
   // キャリブレーション状態 ('idle' | 'waiting' | 'sampling' | 'done')
   autoCalibState: 'idle',
@@ -77,6 +88,7 @@ const EyeEngine = {
 
   // コールバック
   onUpdateCallback: null,
+  onStatusCallback: null,
   onErrorCallback: null,
 
   clamp(min, max, val) {
@@ -106,8 +118,8 @@ const EyeEngine = {
     } catch (e) {}
   },
 
-  async createLandmarker(filesetResolver, FaceLandmarker, delegate) {
-    return await FaceLandmarker.createFromOptions(filesetResolver, {
+  async createLandmarker(delegate) {
+    return await this.FaceLandmarkerClass.createFromOptions(this.filesetResolver, {
       baseOptions: {
         modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task',
         delegate
@@ -121,22 +133,37 @@ const EyeEngine = {
     });
   },
 
-  async ensureModel() {
-    if (this.faceLandmarker) return true;
+  async ensureModel(forceCpu = false) {
+    if (this.faceLandmarker && (!forceCpu || this.activeDelegate === 'CPU')) return true;
     if (this.modelLoadPromise) return this.modelLoadPromise;
 
     this.modelLoadPromise = (async () => {
       try {
-        const vision = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs');
-        const { FilesetResolver, FaceLandmarker } = vision;
-        const filesetResolver = await FilesetResolver.forVisionTasks(
-          'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm'
-        );
-        try {
-          this.faceLandmarker = await this.createLandmarker(filesetResolver, FaceLandmarker, 'GPU');
-        } catch (gpuErr) {
-          console.warn('GPU delegate unavailable, falling back to CPU:', gpuErr);
-          this.faceLandmarker = await this.createLandmarker(filesetResolver, FaceLandmarker, 'CPU');
+        if (!this.FaceLandmarkerClass || !this.filesetResolver) {
+          const vision = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs');
+          this.FaceLandmarkerClass = vision.FaceLandmarker;
+          this.filesetResolver = await vision.FilesetResolver.forVisionTasks(
+            'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm'
+          );
+        }
+
+        if (this.faceLandmarker) {
+          try { this.faceLandmarker.close(); } catch (e) {}
+          this.faceLandmarker = null;
+        }
+
+        if (forceCpu) {
+          this.faceLandmarker = await this.createLandmarker('CPU');
+          this.activeDelegate = 'CPU';
+        } else {
+          try {
+            this.faceLandmarker = await this.createLandmarker('GPU');
+            this.activeDelegate = 'GPU';
+          } catch (gpuErr) {
+            console.warn('GPU delegate unavailable, falling back to CPU:', gpuErr);
+            this.faceLandmarker = await this.createLandmarker('CPU');
+            this.activeDelegate = 'CPU';
+          }
         }
         return true;
       } catch (err) {
@@ -150,25 +177,45 @@ const EyeEngine = {
     return this.modelLoadPromise;
   },
 
-  async startEyeCamera(onUpdate, onError) {
+  async fallbackToCpuRuntime() {
+    if (this.isSwitchingToCpu || this.activeDelegate === 'CPU' || !this.isEyeActive) return;
+    this.isSwitchingToCpu = true;
+    if (this.onStatusCallback) this.onStatusCallback('互換モードへ切替中…');
+    const ok = await this.ensureModel(true);
+    this.isSwitchingToCpu = false;
+    this.consecutiveFrameErrors = 0;
+    if (!ok && this.isEyeActive) {
+      const cb = this.onErrorCallback;
+      this.stopEyeCamera();
+      alert('この端末のブラウザで視線認識の処理を継続できませんでした。');
+      if (cb) cb(new Error('CPU fallback failed'));
+    } else if (ok && this.isEyeActive) {
+      this.resetCalibration();
+    }
+  },
+
+  async startEyeCamera(onUpdate, onStatus, onError) {
     const reqId = ++this.startRequestId;
     this.onUpdateCallback = onUpdate;
+    this.onStatusCallback = onStatus;
     this.onErrorCallback = onError;
+    this.consecutiveFrameErrors = 0;
     this.stopOutCamera();
 
     const videoEl = document.getElementById('webcam');
     const statusEl = document.getElementById('status-indicator');
-    document.body.classList.add('gaze-loading');
     if (statusEl) statusEl.className = 'loading';
 
     let acquiredStream = null;
     try {
-      const modelOk = await this.ensureModel();
+      if (this.onStatusCallback) this.onStatusCallback('AIモデルを読み込み中…');
+      const modelOk = await this.ensureModel(false);
       if (reqId !== this.startRequestId) return false;
       if (!modelOk) {
         throw new Error('視線認識モデルの読み込みに失敗しました。通信環境を確認してください。');
       }
 
+      if (this.onStatusCallback) this.onStatusCallback('カメラを起動中…');
       if (!this.stream) {
         acquiredStream = await navigator.mediaDevices.getUserMedia({
           video: { facingMode: 'user', width: { ideal: 320 }, height: { ideal: 240 } },
@@ -193,8 +240,6 @@ const EyeEngine = {
 
       this.isEyeActive = true;
       this.lastVideoTime = -1;
-      document.body.classList.remove('gaze-loading');
-      document.body.classList.add('gaze-active');
       if (statusEl) statusEl.className = 'active';
 
       this.resetCalibration();
@@ -207,9 +252,10 @@ const EyeEngine = {
       }
       if (reqId !== this.startRequestId) return false;
       console.error('Camera/Model start error:', err);
+      const cb = this.onErrorCallback;
       this.stopEyeCamera();
       alert('カメラまたは視線認識を起動できませんでした。ブラウザのカメラ許可設定と通信環境を確認してください。');
-      if (this.onErrorCallback) this.onErrorCallback(err);
+      if (cb) cb(err);
       return false;
     }
   },
@@ -219,6 +265,8 @@ const EyeEngine = {
     this.isEyeActive = false;
     this.autoCalibState = 'idle';
     this.onUpdateCallback = null;
+    this.onStatusCallback = null;
+    this.onErrorCallback = null;
     if (this.rafId) {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
@@ -233,7 +281,6 @@ const EyeEngine = {
     const statusEl = document.getElementById('status-indicator');
     if (statusEl) statusEl.className = '';
 
-    document.body.classList.remove('gaze-loading', 'gaze-active');
     this.hideCalibOverlay();
   },
 
@@ -276,6 +323,7 @@ const EyeEngine = {
     const videoEl = document.getElementById('webcam');
 
     if (
+      !this.isSwitchingToCpu &&
       videoEl &&
       this.faceLandmarker &&
       videoEl.readyState >= 2 &&
@@ -284,11 +332,18 @@ const EyeEngine = {
     ) {
       this.lastVideoTime = videoEl.currentTime;
       const now = performance.now();
+      const ts = now > this.lastTimestampMs ? now : this.lastTimestampMs + 1;
+      this.lastTimestampMs = ts;
       try {
-        const results = this.faceLandmarker.detectForVideo(videoEl, now);
-        this.processResults(results, now);
+        const results = this.faceLandmarker.detectForVideo(videoEl, ts);
+        this.consecutiveFrameErrors = 0;
+        this.processResults(results, ts);
       } catch (err) {
+        this.consecutiveFrameErrors++;
         console.warn('detectForVideo frame error:', err);
+        if (this.consecutiveFrameErrors >= 5 && this.activeDelegate === 'GPU') {
+          this.fallbackToCpuRuntime();
+        }
       }
     }
 

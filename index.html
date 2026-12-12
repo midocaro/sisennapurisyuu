@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
-  <title>視線トレーニング＆返事アプリ</title>
+  <title>視線トレーニング＆返事アプリ (v3)</title>
   <style>
     :root {
       --bg-color: #0b1120;
@@ -46,6 +46,21 @@
       background: rgba(11, 17, 32, 0.96);
       border-bottom: 1px solid #1e293b;
       gap: 8px;
+    }
+    .header-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .version-badge {
+      font-size: 11px;
+      font-weight: 700;
+      color: #94a3b8;
+      background: #1e293b;
+      border: 1px solid #334155;
+      border-radius: 6px;
+      padding: 2px 7px;
+      letter-spacing: 0.5px;
     }
     .back-btn {
       background: #334155;
@@ -136,7 +151,7 @@
       border: 2px solid #334155;
       background: #000;
       z-index: 950;
-      opacity: 0.8;
+      opacity: 0.85;
       display: none;
       align-items: center;
       justify-content: center;
@@ -277,7 +292,7 @@
       flex-direction: column;
     }
 
-    /* 3-3. 教員用コンパクト矢印スライダー（◀ ● ▶） */
+    /* 教員用コンパクト矢印スライダー（◀ ● ▶） */
     #teacher-gaze-bar {
       display: none;
       width: 100%;
@@ -298,7 +313,7 @@
       display: flex;
       align-items: center;
       gap: 8px;
-      width: min(340px, 52dvw);
+      width: min(340px, 50dvw);
     }
     .slider-arrow {
       font-size: 16px;
@@ -368,11 +383,11 @@
       font-size: 13px;
       font-weight: 700;
       color: #cbd5e1;
-      min-width: 140px;
+      min-width: 165px;
       text-align: left;
     }
 
-    /* 3-2. 中央フォーカスアニメーション（0.5秒キャリブレーション中） */
+    /* 中央フォーカスアニメーション（0.5秒キャリブレーション中） */
     #calib-focus-overlay {
       position: absolute;
       inset: 0;
@@ -390,13 +405,13 @@
       width: 190px;
       height: 190px;
       border-radius: 50%;
-      background: rgba(15, 23, 42, 0.92);
-      border: 3px solid rgba(56, 189, 248, 0.4);
+      background: rgba(15, 23, 42, 0.94);
+      border: 3px solid rgba(56, 189, 248, 0.5);
       display: flex;
       flex-direction: column;
       align-items: center;
       justify-content: center;
-      box-shadow: 0 0 36px rgba(0, 0, 0, 0.85);
+      box-shadow: 0 0 36px rgba(0, 0, 0, 0.88);
     }
     .calib-progress-ring {
       position: absolute;
@@ -731,7 +746,10 @@
 
   <!-- ヘッダー -->
   <header>
-    <button class="back-btn" id="btn-back" onclick="AppRouter.goBack()">◀ もどる</button>
+    <div class="header-left">
+      <button class="back-btn" id="btn-back" onclick="AppRouter.goBack()">◀ もどる</button>
+      <span class="version-badge" id="version-badge">v3</span>
+    </div>
     <div class="header-controls">
       <div class="gaze-ctrl-group">
         <button class="ctrl-btn btn-recalib" id="btn-recalib" onclick="EyeEngine.resetCalibration()">🎯 正面リセット</button>
@@ -845,9 +863,9 @@
     <div class="photo-tray" id="photo-tray"></div>
   </div>
 
-  <!-- 共通エンジン ＆ 各機能JSの読み込み -->
-  <script src="eye-engine.js"></script>
-  <script src="apps/reply.js"></script>
+  <!-- キャッシュ回避クエリ付きで読み込み -->
+  <script src="eye-engine.js?v=v3"></script>
+  <script src="apps/reply.js?v=v3"></script>
 
   <script>
     // --- 画面ルーター管理 ---
