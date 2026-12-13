@@ -727,7 +727,7 @@
       text-align: center;
     }
 
-    /* 3. カメラ撮影画面（アウトカメラ・正像） */
+    /* 3. カメラ・画像追加画面（アウトカメラ・正像 ＋ ファイル選択） */
     #photo-screen {
       align-items: center;
       padding: clamp(10px, 2dvh, 20px) 16px;
@@ -778,6 +778,8 @@
       background: rgba(0, 0, 0, 0.55);
       text-align: center;
       padding: 12px;
+      line-height: 1.5;
+      white-space: pre-line;
     }
 
     #photo-camera-msg.hidden {
@@ -790,13 +792,13 @@
       align-items: center;
       justify-content: center;
       gap: 10px;
-      width: min(640px, 96%);
+      width: min(720px, 96%);
     }
 
     .action-btn {
       border: none;
       border-radius: 10px;
-      padding: 11px 22px;
+      padding: 11px 20px;
       font-size: 15px;
       font-weight: 800;
       font-family: inherit;
@@ -816,6 +818,11 @@
     .action-primary {
       background: var(--accent);
       color: #0b1120;
+    }
+
+    .action-file {
+      background: #a78bfa;
+      color: #1e1b4b;
     }
 
     .action-go {
@@ -1046,8 +1053,8 @@
       </button>
       <button type="button" class="mode-btn" id="open-photo">
         <span class="mode-icon">📷</span>
-        <span class="mode-name">カメラで追加</span>
-        <span class="mode-desc">2〜10枚 撮影して選択</span>
+        <span class="mode-name">カメラ・画像で追加</span>
+        <span class="mode-desc">2〜10枚 撮影・ファイルから選択</span>
       </button>
     </div>
   </section>
@@ -1083,7 +1090,7 @@
     </div>
   </section>
 
-  <!-- 3. 写真撮影画面（アウトカメラ） -->
+  <!-- 3. 写真撮影・画像ファイル追加画面 -->
   <section id="photo-screen" class="screen">
     <div class="photo-camera-box">
       <video id="photo-out-feed" playsinline autoplay muted></video>
@@ -1093,11 +1100,13 @@
 
     <div class="photo-actions">
       <button type="button" class="action-btn action-primary" id="btn-snap" disabled>📸 撮影する</button>
+      <button type="button" class="action-btn action-file" id="btn-pick-files">📁 画像を選ぶ</button>
+      <input type="file" id="photo-file-input" accept="image/*" multiple style="display: none;">
       <button type="button" class="action-btn action-go" id="btn-start-photo" disabled>✅ 決定（選択画面へ）</button>
       <button type="button" class="action-btn action-clear" id="btn-clear-photos" disabled>🗑️ すべて消す</button>
     </div>
 
-    <p id="photo-count-info">現在: 0枚 / 最大10枚（あと2枚撮影してください）</p>
+    <p id="photo-count-info">現在: 0枚 / 最大10枚（あと2枚追加してください）</p>
     <div id="photo-tray"></div>
   </section>
 
@@ -1149,6 +1158,8 @@
     const shutterFlash = document.getElementById('shutter-flash');
     const photoCameraMsg = document.getElementById('photo-camera-msg');
     const btnSnap = document.getElementById('btn-snap');
+    const btnPickFiles = document.getElementById('btn-pick-files');
+    const photoFileInput = document.getElementById('photo-file-input');
     const btnStartPhoto = document.getElementById('btn-start-photo');
     const btnClearPhotos = document.getElementById('btn-clear-photos');
     const photoCountInfo = document.getElementById('photo-count-info');
@@ -2133,22 +2144,22 @@
       setGazeModeUI('off', '顔を探しています…');
     }
 
-    // --- 写真撮影モード（アウトカメラ） ---
+    // --- 写真撮影・画像ファイル追加モード ---
     async function openPhotoSetup() {
       unlockAudio();
       stopGazeMode();
-      headerTitle.textContent = '📷 カメラで追加';
+      headerTitle.textContent = '📷 カメラ・画像で追加';
       setScreen('photo');
       renderPhotoTray();
 
       if (!window.isSecureContext) {
-        photoCameraMsg.textContent = 'カメラは https:// のURLから開くと使えます。';
+        photoCameraMsg.textContent = 'カメラは https:// のURLから開くと使えます。\n「📁 画像を選ぶ」からファイルを追加できます。';
         photoCameraMsg.classList.remove('hidden');
         btnSnap.disabled = true;
         return;
       }
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        photoCameraMsg.textContent = 'このブラウザはカメラ機能に対応していません。';
+        photoCameraMsg.textContent = 'このブラウザはカメラ機能に対応していません。\n「📁 画像を選ぶ」からファイルを追加できます。';
         photoCameraMsg.classList.remove('hidden');
         btnSnap.disabled = true;
         return;
@@ -2182,7 +2193,7 @@
         if (acquired) acquired.getTracks().forEach((t) => t.stop());
         if (myOutSession !== outSessionId) return;
         console.error('Out camera start failed:', err);
-        photoCameraMsg.textContent = 'カメラを起動できませんでした。許可設定を確認してください。';
+        photoCameraMsg.textContent = 'カメラを起動できませんでした。\n「📁 画像を選ぶ」からファイルを追加できます。';
         photoCameraMsg.classList.remove('hidden');
         btnSnap.disabled = true;
       }
@@ -2222,14 +2233,89 @@
       renderPhotoTray();
     }
 
+    function loadImageFileAsDataUrl(file) {
+      return new Promise((resolve, reject) => {
+        const objectUrl = URL.createObjectURL(file);
+        const img = new Image();
+        img.onload = () => {
+          URL.revokeObjectURL(objectUrl);
+          try {
+            const srcW = img.naturalWidth || img.width;
+            const srcH = img.naturalHeight || img.height;
+            const maxSide = 800;
+            const longest = Math.max(srcW, srcH);
+            const scale = longest > maxSide ? maxSide / longest : 1;
+
+            const canvas = document.createElement('canvas');
+            canvas.width = Math.max(1, Math.round(srcW * scale));
+            canvas.height = Math.max(1, Math.round(srcH * scale));
+            const ctx = canvas.getContext('2d');
+            // 透過PNGの黒線・黒文字が見えなくなるのを防ぐため白背景を敷く
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+            resolve(canvas.toDataURL('image/jpeg', 0.85));
+          } catch (err) {
+            reject(err);
+          }
+        };
+        img.onerror = () => {
+          URL.revokeObjectURL(objectUrl);
+          reject(new Error('Image load failed'));
+        };
+        img.src = objectUrl;
+      });
+    }
+
+    async function handleFileSelect(event) {
+      const files = Array.from(event.target.files || []).filter(
+        (f) => f.type.startsWith('image/') || /\.(png|jpe?g|gif|webp|bmp|heic|heif)$/i.test(f.name)
+      );
+      event.target.value = '';
+      if (!files.length) return;
+
+      const remaining = MAX_PHOTOS - photos.length;
+      if (remaining <= 0) {
+        alert(`画像は最大${MAX_PHOTOS}枚まで追加できます。`);
+        return;
+      }
+
+      const targets = files.slice(0, remaining);
+      let addedCount = 0;
+
+      for (const file of targets) {
+        try {
+          const dataUrl = await loadImageFileAsDataUrl(file);
+          if (photos.length < MAX_PHOTOS) {
+            photos.push(dataUrl);
+            addedCount += 1;
+          }
+        } catch (err) {
+          console.warn('Skipped unreadable image file:', file.name, err);
+        }
+      }
+
+      if (addedCount > 0) {
+        playTone(660, 880, 0.1, 0.16);
+        renderPhotoTray();
+      } else {
+        alert('選択した画像を読み込めませんでした。JPEGやPNG形式をお試しください。');
+      }
+
+      if (files.length > remaining) {
+        alert(`画像は最大${MAX_PHOTOS}枚までのため、最初の${addedCount}枚を追加しました。`);
+      }
+    }
+
     function updatePhotoButtons() {
       const count = photos.length;
       btnSnap.disabled = !outStream || count >= MAX_PHOTOS;
+      btnPickFiles.disabled = count >= MAX_PHOTOS;
       btnStartPhoto.disabled = count < 2;
       btnClearPhotos.disabled = count === 0;
 
       if (count < 2) {
-        photoCountInfo.textContent = `現在: ${count}枚 / 最大${MAX_PHOTOS}枚（あと${2 - count}枚で決定できます）`;
+        photoCountInfo.textContent = `現在: ${count}枚 / 最大${MAX_PHOTOS}枚（あと${2 - count}枚追加してください）`;
       } else if (count < MAX_PHOTOS) {
         photoCountInfo.textContent = `現在: ${count}枚 / 最大${MAX_PHOTOS}枚（決定できます・あと${MAX_PHOTOS - count}枚追加OK）`;
       } else {
@@ -2295,6 +2381,14 @@
     });
 
     btnSnap.addEventListener('click', snapPhoto);
+    btnPickFiles.addEventListener('click', () => {
+      unlockAudio();
+      if (photos.length >= MAX_PHOTOS) return;
+      photoFileInput.value = '';
+      photoFileInput.click();
+    });
+    photoFileInput.addEventListener('change', handleFileSelect);
+
     btnStartPhoto.addEventListener('click', () => {
       if (photos.length >= 2) openPlayMode('photo');
     });
